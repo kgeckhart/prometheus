@@ -321,13 +321,18 @@ func (s *stripeSeries) GetLatestExemplar(ref chunks.HeadSeriesRef) *exemplar.Exe
 	return exemplar
 }
 
-func (s *stripeSeries) SetLatestExemplar(ref chunks.HeadSeriesRef, exemplar *exemplar.Exemplar) {
+// SetLatestExemplar records e as the series' latest exemplar unless the current
+// latest has a newer timestamp, so exemplars accepted inside the out-of-order
+// time window don't move it back. This matches the Head.
+func (s *stripeSeries) SetLatestExemplar(ref chunks.HeadSeriesRef, e exemplar.Exemplar) {
 	i := s.refLock(ref)
 
-	// Make sure that's a valid series id and record its latest exemplar
+	// Make sure that's a valid series id and record its latest exemplar.
 	s.locks[i].Lock()
 	if s.series[i][ref] != nil {
-		s.exemplars[i][ref] = exemplar
+		if prev := s.exemplars[i][ref]; prev == nil || e.Ts >= prev.Ts {
+			s.exemplars[i][ref] = &e
+		}
 	}
 	s.locks[i].Unlock()
 }

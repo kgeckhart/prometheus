@@ -949,6 +949,12 @@ type appenderBase struct {
 	pendingExamplars       []record.RefExemplar
 	pendingMetadata        []record.RefMetadata
 
+	// HasTs of each element of pendingExamplars, which the WAL record doesn't carry.
+	pendingExemplarsHasTs []bool
+
+	// Newest exemplar kept per series in this commit, set as the latest once logged.
+	commitLatestExemplars map[chunks.HeadSeriesRef]exemplar.Exemplar
+
 	// Pointers to the series referenced by each element of pendingSamples.
 	// Series lock is not held on elements.
 	sampleSeries []*memSeries
@@ -1089,15 +1095,21 @@ func (a *appender) AppendExemplar(ref storage.SeriesRef, _ labels.Labels, e exem
 		return 0, err
 	}
 
-	a.series.SetLatestExemplar(s.ref, &e)
+	a.appendPendingExemplar(s.ref, e)
+	a.metrics.totalAppendedExemplars.Inc()
+	return storage.SeriesRef(s.ref), nil
+}
+
+// appendPendingExemplar buffers e for commit. The series' latest exemplar only
+// moves at commit, so a rollback leaves it untouched, like the Head.
+func (a *appenderBase) appendPendingExemplar(ref chunks.HeadSeriesRef, e exemplar.Exemplar) {
 	a.pendingExamplars = append(a.pendingExamplars, record.RefExemplar{
-		Ref:    s.ref,
+		Ref:    ref,
 		T:      e.Ts,
 		V:      e.Value,
 		Labels: e.Labels,
 	})
-	a.metrics.totalAppendedExemplars.Inc()
-	return storage.SeriesRef(s.ref), nil
+	a.pendingExemplarsHasTs = append(a.pendingExemplarsHasTs, e.HasTs)
 }
 
 func (a *appenderBase) validateExemplar(ref chunks.HeadSeriesRef, e exemplar.Exemplar) error {
@@ -1118,14 +1130,71 @@ func (a *appenderBase) validateExemplar(ref chunks.HeadSeriesRef, e exemplar.Exe
 	}); err != nil {
 		return err
 	}
-	// Check for duplicate vs last stored exemplar for this series, and discard those.
-	// Otherwise, record the current exemplar as the latest.
-	// Prometheus' TSDB returns 0 when encountering duplicates, so we do the same here.
-	prevExemplar := a.series.GetLatestExemplar(ref)
-	if prevExemplar != nil && prevExemplar.Equals(e) {
+	// Like the Head, validate against the last committed exemplar only. Exemplars
+	// that are out of order within the batch are dropped at commit.
+	return a.checkExemplarOrder(a.series.GetLatestExemplar(ref), e)
+}
+
+// checkExemplarOrder checks e against the series' latest exemplar prev, which
+// may be nil. Prometheus' TSDB returns 0 when encountering duplicates, so we do
+// the same here.
+func (a *appenderBase) checkExemplarOrder(prev *exemplar.Exemplar, e exemplar.Exemplar) error {
+	if prev == nil {
+		return nil
+	}
+	if prev.Equals(e) {
 		return storage.ErrDuplicateExemplar
 	}
+	// Reject exemplars older than the out-of-order time window, matching the Head's
+	// exemplar storage. Exemplars with the same timestamp are ordered by value, then
+	// by label hash.
+	if (e.Ts < prev.Ts && e.Ts <= a.minValidTime(prev.Ts)) ||
+		(e.Ts == prev.Ts && e.Value < prev.Value) ||
+		(e.Ts == prev.Ts && e.Value == prev.Value && e.Labels.Hash() < prev.Labels.Hash()) {
+		return storage.ErrOutOfOrderExemplar
+	}
 	return nil
+}
+
+// dropUnorderedExemplars re-checks pending exemplars in order against each
+// series' latest exemplar, advanced by the ones kept so far, and drops
+// duplicates and out-of-order ones from pendingExamplars. Like the Head's
+// commit, drops are not an error. The latest exemplars only move once the
+// kept ones are logged, in setLatestExemplars.
+func (a *appenderBase) dropUnorderedExemplars() {
+	if len(a.pendingExamplars) == 0 {
+		return
+	}
+	if a.commitLatestExemplars == nil {
+		a.commitLatestExemplars = map[chunks.HeadSeriesRef]exemplar.Exemplar{}
+	}
+	kept := a.pendingExamplars[:0]
+	for i, re := range a.pendingExamplars {
+		e := exemplar.Exemplar{Labels: re.Labels, Value: re.V, Ts: re.T, HasTs: a.pendingExemplarsHasTs[i]}
+		prev := a.series.GetLatestExemplar(re.Ref)
+		if batchPrev, ok := a.commitLatestExemplars[re.Ref]; ok {
+			prev = &batchPrev
+		}
+		if a.checkExemplarOrder(prev, e) != nil {
+			continue
+		}
+		if prev == nil || e.Ts >= prev.Ts {
+			a.commitLatestExemplars[re.Ref] = e
+		}
+		kept = append(kept, re)
+	}
+	clear(a.pendingExamplars[len(kept):])
+	a.pendingExamplars = kept
+}
+
+// setLatestExemplars sets the latest exemplars found by dropUnorderedExemplars.
+// SetLatestExemplar only moves forward, so a concurrent commit of older
+// exemplars for the same series can't move the latest back.
+func (a *appenderBase) setLatestExemplars() {
+	for ref, e := range a.commitLatestExemplars {
+		a.series.SetLatestExemplar(ref, e)
+	}
+	clear(a.commitLatestExemplars)
 }
 
 func (a *appender) AppendHistogram(ref storage.SeriesRef, l labels.Labels, t int64, h *histogram.Histogram, fh *histogram.FloatHistogram) (storage.SeriesRef, error) {
@@ -1411,6 +1480,7 @@ func (a *appenderBase) log() error {
 		}
 	}
 
+	a.dropUnorderedExemplars()
 	if len(a.pendingExamplars) > 0 {
 		buf = encoder.Exemplars(a.pendingExamplars, buf)
 		if err := a.wal.Log(buf); err != nil {
@@ -1418,6 +1488,7 @@ func (a *appenderBase) log() error {
 		}
 		buf = buf[:0]
 	}
+	a.setLatestExemplars()
 
 	var series *memSeries
 	for i, s := range a.pendingSamples {
@@ -1455,7 +1526,8 @@ func (a *appenderBase) log() error {
 // clearData clears all pending data before the appender is returned to its sync.Pool.
 // NOTE: Go's clear built-in only zeroes up to len(s); elements in s[len(s):cap(s)]
 // are already zero because pending slices are only ever grown via append and
-// cleared here before reslicing to [:0].
+// cleared here before reslicing to [:0]. dropUnorderedExemplars shrinks
+// pendingExamplars in place and zeroes the tail it drops.
 func (a *appenderBase) clearData() {
 	clear(a.pendingSeries)
 	a.pendingSeries = a.pendingSeries[:0]
@@ -1467,6 +1539,8 @@ func (a *appenderBase) clearData() {
 	a.pendingFloatHistograms = a.pendingFloatHistograms[:0]
 	clear(a.pendingExamplars)
 	a.pendingExamplars = a.pendingExamplars[:0]
+	a.pendingExemplarsHasTs = a.pendingExemplarsHasTs[:0]
+	clear(a.commitLatestExemplars)
 	clear(a.pendingMetadata)
 	a.pendingMetadata = a.pendingMetadata[:0]
 	clear(a.sampleSeries)

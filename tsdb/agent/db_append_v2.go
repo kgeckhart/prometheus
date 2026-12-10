@@ -188,13 +188,7 @@ func (a *appenderV2) appendExemplars(s *memSeries, exemplar []exemplar.Exemplar)
 			continue
 		}
 
-		a.series.SetLatestExemplar(s.ref, &e)
-		a.pendingExamplars = append(a.pendingExamplars, record.RefExemplar{
-			Ref:    s.ref,
-			T:      e.Ts,
-			V:      e.Value,
-			Labels: e.Labels,
-		})
+		a.appendPendingExemplar(s.ref, e)
 		a.metrics.totalAppendedExemplars.Inc()
 	}
 	if len(errs) > 0 {

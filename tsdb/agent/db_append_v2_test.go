@@ -854,45 +854,222 @@ func Test_ExistingWAL_NextRef_AppendV2(t *testing.T) {
 	require.Equal(t, uint64(seriesCount+histogramCount), db.nextRef.Load(), "nextRef should be equal to the number of series written across the entire WAL")
 }
 
-func TestStorage_DuplicateExemplarsIgnored_AppendV2(t *testing.T) {
-	s := createTestAgentDB(t, nil, DefaultOptions())
-	app := s.AppenderV2(context.Background())
-	defer s.Close()
-
-	// Write a few exemplars to our appender and call Commit().
-	// If the Labels, Value or Timestamp are different than the last exemplar,
-	// then a new one should be appended; Otherwise, it should be skipped.
-	e1 := exemplar.Exemplar{Labels: labels.FromStrings("a", "1"), Value: 20, Ts: 10, HasTs: true}
-	e2 := exemplar.Exemplar{Labels: labels.FromStrings("b", "2"), Value: 20, Ts: 10, HasTs: true}
-	e3 := exemplar.Exemplar{Labels: labels.FromStrings("b", "2"), Value: 42, Ts: 10, HasTs: true}
-	e4 := exemplar.Exemplar{Labels: labels.FromStrings("b", "2"), Value: 42, Ts: 25, HasTs: true}
-
-	_, err := app.Append(0, labels.FromStrings("a", "1"), 0, 0, 0, nil, nil, storage.AOptions{
-		Exemplars: []exemplar.Exemplar{e1, e1, e2, e2, e2, e3, e3, e4, e4},
-	})
-	require.NoError(t, err, "should not reject valid series")
-	require.NoError(t, app.Commit())
-
-	// Read back what was written to the WAL.
-	var walExemplarsCount int
-	sr, err := wlog.NewSegmentsReader(s.wal.Dir())
-	require.NoError(t, err)
-	defer sr.Close()
-	r := wlog.NewReader(sr)
-
-	dec := record.NewDecoder(labels.NewSymbolTable(), promslog.NewNopLogger())
-	for r.Next() {
-		rec := r.Record()
-		if dec.Type(rec) == record.Exemplars {
-			var exemplars []record.RefExemplar
-			exemplars, err = dec.Exemplars(rec, exemplars)
-			require.NoError(t, err)
-			walExemplarsCount += len(exemplars)
-		}
+func TestStorage_DuplicateAndOutOfOrderExemplars(t *testing.T) {
+	ex := func(id string, v float64, ts int64) exemplar.Exemplar {
+		return exemplar.Exemplar{Labels: labels.FromStrings("id", id), Value: v, Ts: ts, HasTs: true}
+	}
+	type batch struct {
+		exemplars []exemplar.Exemplar
+		wantErrs  []error // Errors returned at append, one per exemplar.
+		rollback  bool
+	}
+	// one is a committed batch with a single exemplar.
+	one := func(e exemplar.Exemplar, wantErr error) batch {
+		return batch{exemplars: []exemplar.Exemplar{e}, wantErrs: []error{wantErr}}
+	}
+	// Label hashes are ordered id=2 < id=3 < id=1.
+	cases := []struct {
+		name        string
+		oooWindow   int64
+		batches     []batch
+		wantWritten []exemplar.Exemplar
+	}{
+		{
+			name: "exact duplicates are ignored",
+			batches: []batch{
+				one(ex("1", 1, 10), nil), one(ex("1", 1, 10), nil), one(ex("1", 2, 10), nil), one(ex("1", 2, 10), nil), one(ex("1", 2, 25), nil),
+			},
+			wantWritten: []exemplar.Exemplar{ex("1", 1, 10), ex("1", 2, 10), ex("1", 2, 25)},
+		},
+		{
+			name: "exact duplicates without timestamps are ignored",
+			batches: []batch{
+				one(exemplar.Exemplar{Labels: labels.FromStrings("id", "1"), Value: 1, Ts: 10}, nil),
+				one(exemplar.Exemplar{Labels: labels.FromStrings("id", "1"), Value: 1, Ts: 20}, nil),
+			},
+			wantWritten: []exemplar.Exemplar{ex("1", 1, 10)},
+		},
+		{
+			name:        "older than newest is rejected with no window",
+			batches:     []batch{one(ex("1", 1, 10), nil), one(ex("1", 1, 9), storage.ErrOutOfOrderExemplar), one(ex("1", 1, 11), nil)},
+			wantWritten: []exemplar.Exemplar{ex("1", 1, 10), ex("1", 1, 11)},
+		},
+		{
+			name:        "older than newest is accepted inside the window",
+			oooWindow:   5,
+			batches:     []batch{one(ex("1", 1, 10), nil), one(ex("1", 1, 5), storage.ErrOutOfOrderExemplar), one(ex("1", 1, 6), nil)},
+			wantWritten: []exemplar.Exemplar{ex("1", 1, 10), ex("1", 1, 6)},
+		},
+		{
+			name:      "window stays anchored to the newest exemplar",
+			oooWindow: 5,
+			batches: []batch{
+				one(ex("1", 1, 10), nil), one(ex("1", 1, 6), nil), one(ex("1", 1, 2), storage.ErrOutOfOrderExemplar), one(ex("1", 1, 10), nil),
+			},
+			wantWritten: []exemplar.Exemplar{ex("1", 1, 10), ex("1", 1, 6)},
+		},
+		{
+			name:        "older than newest is accepted with an unbounded window",
+			oooWindow:   math.MaxInt64,
+			batches:     []batch{one(ex("1", 1, 1000), nil), one(ex("1", 1, 1), nil)},
+			wantWritten: []exemplar.Exemplar{ex("1", 1, 1000), ex("1", 1, 1)},
+		},
+		{
+			name:        "same timestamp is ordered by value",
+			batches:     []batch{one(ex("1", 2, 10), nil), one(ex("1", 1, 10), storage.ErrOutOfOrderExemplar), one(ex("1", 3, 10), nil)},
+			wantWritten: []exemplar.Exemplar{ex("1", 2, 10), ex("1", 3, 10)},
+		},
+		{
+			name:        "same timestamp and value is ordered by label hash",
+			batches:     []batch{one(ex("3", 1, 10), nil), one(ex("2", 1, 10), storage.ErrOutOfOrderExemplar), one(ex("1", 1, 10), nil)},
+			wantWritten: []exemplar.Exemplar{ex("3", 1, 10), ex("1", 1, 10)},
+		},
+		{
+			name:        "same timestamp is ordered with an unbounded window",
+			oooWindow:   math.MaxInt64,
+			batches:     []batch{one(ex("1", 2, 10), nil), one(ex("1", 1, 10), storage.ErrOutOfOrderExemplar)},
+			wantWritten: []exemplar.Exemplar{ex("1", 2, 10)},
+		},
+		{
+			name: "out of order within a batch is dropped at commit",
+			batches: []batch{
+				{
+					exemplars: []exemplar.Exemplar{ex("1", 1, 10), ex("1", 1, 10), ex("1", 1, 9), ex("1", 1, 11)},
+					wantErrs:  []error{nil, nil, nil, nil},
+				},
+				one(ex("1", 1, 10), storage.ErrOutOfOrderExemplar),
+			},
+			wantWritten: []exemplar.Exemplar{ex("1", 1, 10), ex("1", 1, 11)},
+		},
+		{
+			name:      "window stays anchored to the newest exemplar within a batch",
+			oooWindow: 5,
+			batches: []batch{
+				{
+					exemplars: []exemplar.Exemplar{ex("1", 1, 10), ex("1", 1, 6), ex("1", 1, 2)},
+					wantErrs:  []error{nil, nil, nil},
+				},
+			},
+			wantWritten: []exemplar.Exemplar{ex("1", 1, 10), ex("1", 1, 6)},
+		},
+		{
+			name: "rolled back exemplar does not affect later validation",
+			batches: []batch{
+				{exemplars: []exemplar.Exemplar{ex("1", 1, 10)}, wantErrs: []error{nil}, rollback: true},
+				one(ex("1", 1, 9), nil),
+			},
+			wantWritten: []exemplar.Exemplar{ex("1", 1, 9)},
+		},
 	}
 
-	// We had 9 calls to AppendExemplar but only 4 of those should have gotten through.
-	require.Equal(t, 4, walExemplarsCount)
+	for _, c := range cases {
+		for _, appenderVersion := range []string{"v1", "v2"} {
+			t.Run(fmt.Sprintf("%s/%s", c.name, appenderVersion), func(t *testing.T) {
+				opts := DefaultOptions()
+				opts.OutOfOrderTimeWindow = c.oooWindow
+				s := createTestAgentDB(t, nil, opts)
+				defer s.Close()
+
+				lset := labels.FromStrings("a", "1")
+				for bi, b := range c.batches {
+					sampleTs := int64(bi)
+					var app interface {
+						Commit() error
+						Rollback() error
+					}
+					switch appenderVersion {
+					case "v1":
+						appV1 := s.Appender(context.Background())
+						app = appV1
+						ref, err := appV1.Append(0, lset, sampleTs, 0)
+						require.NoError(t, err)
+						for i, e := range b.exemplars {
+							_, err := appV1.AppendExemplar(ref, lset, e)
+							require.ErrorIs(t, err, b.wantErrs[i], "batch %d, exemplar %d", bi, i)
+						}
+					case "v2":
+						appV2 := s.AppenderV2(context.Background())
+						app = appV2
+						_, err := appV2.Append(0, lset, 0, sampleTs, 0, nil, nil, storage.AOptions{Exemplars: b.exemplars})
+						gotErrs := make([]error, len(b.exemplars))
+						if err != nil {
+							var partialErr *storage.AppendPartialError
+							require.ErrorAs(t, err, &partialErr)
+							for _, eErr := range partialErr.ExemplarErrors {
+								gotErrs[eErr.Index] = eErr.Err
+							}
+						}
+						for i := range b.exemplars {
+							require.ErrorIs(t, gotErrs[i], b.wantErrs[i], "batch %d, exemplar %d", bi, i)
+						}
+					}
+					if b.rollback {
+						require.NoError(t, app.Rollback())
+					} else {
+						require.NoError(t, app.Commit())
+					}
+				}
+
+				// Read back what was written to the WAL.
+				var written []exemplar.Exemplar
+				sr, err := wlog.NewSegmentsReader(s.wal.Dir())
+				require.NoError(t, err)
+				defer sr.Close()
+				r := wlog.NewReader(sr)
+
+				dec := record.NewDecoder(labels.NewSymbolTable(), promslog.NewNopLogger())
+				for r.Next() {
+					rec := r.Record()
+					if dec.Type(rec) == record.Exemplars {
+						exemplars, err := dec.Exemplars(rec, nil)
+						require.NoError(t, err)
+						for _, e := range exemplars {
+							written = append(written, exemplar.Exemplar{Labels: e.Labels, Value: e.V, Ts: e.T, HasTs: true})
+						}
+					}
+				}
+				testutil.RequireEqual(t, c.wantWritten, written)
+			})
+		}
+	}
+}
+
+func TestStorage_FailedExemplarWriteKeepsLatestExemplar(t *testing.T) {
+	lset := labels.FromStrings("a", "1")
+	committed := exemplar.Exemplar{Labels: labels.FromStrings("id", "1"), Value: 1, Ts: 10, HasTs: true}
+	failed := exemplar.Exemplar{Labels: labels.FromStrings("id", "1"), Value: 1, Ts: 20, HasTs: true}
+
+	for _, appenderVersion := range []string{"v1", "v2"} {
+		t.Run(appenderVersion, func(t *testing.T) {
+			db := createTestAgentDB(t, nil, DefaultOptions())
+
+			app := db.AppenderV2(context.Background())
+			ref, err := app.Append(0, lset, 0, 1, 1, nil, nil, storage.AOptions{Exemplars: []exemplar.Exemplar{committed}})
+			require.NoError(t, err)
+			require.NoError(t, app.Commit())
+
+			// Close the WAL so the exemplar record, the only one in the next commit, fails to write.
+			require.NoError(t, db.wal.Close())
+			t.Cleanup(func() { require.Error(t, db.Close()) })
+
+			switch appenderVersion {
+			case "v1":
+				app := db.Appender(context.Background())
+				_, err = app.AppendExemplar(ref, lset, failed)
+				require.NoError(t, err)
+				require.Error(t, app.Commit())
+			case "v2":
+				app := db.AppenderV2(context.Background())
+				_, err = app.(storage.ExemplarAppenderV2).AppendExemplars(ref, lset, []exemplar.Exemplar{failed})
+				require.NoError(t, err)
+				require.Error(t, app.Commit())
+			}
+
+			latest := db.series.GetLatestExemplar(chunks.HeadSeriesRef(ref))
+			require.NotNil(t, latest)
+			require.Equal(t, committed.Ts, latest.Ts)
+		})
+	}
 }
 
 func TestStorage_AppendExemplars_AppendV2(t *testing.T) {
