@@ -1897,3 +1897,55 @@ func BenchmarkAppenderClearData(b *testing.B) {
 		}
 	})
 }
+
+// Recommended CLI invocation:
+/*
+	export bench=agentNHCBCommit && go test ./tsdb/agent/... \
+		-run '^$' -bench '^BenchmarkAppenderCommitNHCB$' \
+		-benchtime 1s -count 6 -cpu 2 -timeout 999m -benchmem \
+		| tee ${bench}.txt
+*/
+func BenchmarkAppenderCommitNHCB(b *testing.B) {
+	h := tsdbutil.GenerateTestCustomBucketsHistogram(1)
+	for _, tc := range []struct {
+		name string
+		h    *histogram.Histogram
+		fh   *histogram.FloatHistogram
+	}{
+		{name: "int", h: h},
+		{name: "float", fh: h.ToFloat(nil)},
+	} {
+		b.Run(tc.name, func(b *testing.B) {
+			db := createTestAgentDB(b, nil, DefaultOptions())
+			b.Cleanup(func() { require.NoError(b, db.Close()) })
+
+			const batchSize = 100
+			lsets := make([]labels.Labels, batchSize)
+			refs := make([]storage.SeriesRef, batchSize)
+			app := db.AppenderV2(b.Context())
+			for i := range batchSize {
+				lsets[i] = labels.FromStrings("__name__", "bench_nhcb", "i", strconv.Itoa(i))
+				ref, err := app.Append(0, lsets[i], 0, 1, 0, tc.h, tc.fh, storage.AOptions{})
+				require.NoError(b, err)
+				refs[i] = ref
+			}
+			require.NoError(b, app.Commit())
+
+			var ts int64 = 2
+			b.ReportAllocs()
+			b.ResetTimer()
+			for b.Loop() {
+				ts++
+				app := db.AppenderV2(b.Context())
+				for i := range batchSize {
+					if _, err := app.Append(refs[i], lsets[i], 0, ts, 0, tc.h, tc.fh, storage.AOptions{}); err != nil {
+						b.Fatal(err)
+					}
+				}
+				if err := app.Commit(); err != nil {
+					b.Fatal(err)
+				}
+			}
+		})
+	}
+}

@@ -1385,7 +1385,7 @@ func (a *appenderBase) log() error {
 			buf = buf[:0]
 		}
 		if len(customBucketsHistograms) > 0 {
-			buf = encoder.CustomBucketsHistogramSamples(customBucketsHistograms, nil)
+			buf = encoder.CustomBucketsHistogramSamples(customBucketsHistograms, buf)
 			if err := a.wal.Log(buf); err != nil {
 				return err
 			}
@@ -1403,7 +1403,7 @@ func (a *appenderBase) log() error {
 			buf = buf[:0]
 		}
 		if len(customBucketsFloatHistograms) > 0 {
-			buf = encoder.CustomBucketsFloatHistogramSamples(customBucketsFloatHistograms, nil)
+			buf = encoder.CustomBucketsFloatHistogramSamples(customBucketsFloatHistograms, buf)
 			if err := a.wal.Log(buf); err != nil {
 				return err
 			}
